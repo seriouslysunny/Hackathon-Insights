@@ -3,20 +3,25 @@ info:
   # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: Policy Misalignment Investigator API
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
-    description: Health operations
+  - name: datasets
+  - name: investigations
+  - name: kg
+  - name: feedback
+  - name: ingest
+  - name: repo
+
 paths:
   /healthz:
     get:
       operationId: healthCheck
       tags: [health]
       summary: Health check
-      description: Returns server health status
       responses:
         "200":
           description: Healthy
@@ -24,13 +29,676 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /datasets/summary:
+    get:
+      operationId: getDatasetSummary
+      tags: [datasets]
+      summary: Counts and key facts about the underlying government datasets
+      responses:
+        "200":
+          description: Summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DatasetSummary"
+
+  /datasets/ministries:
+    get:
+      operationId: listMinistries
+      tags: [datasets]
+      summary: Authoritative Alberta ministries
+      responses:
+        "200":
+          description: Ministries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Ministry"
+
+  /datasets/ministries/{name}/programs:
+    get:
+      operationId: listMinistryPrograms
+      tags: [datasets]
+      summary: Top programs for a ministry
+      parameters:
+        - in: path
+          name: name
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: fiscalYear
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Programs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ProgramSummary"
+
+  /datasets/federal/programs:
+    get:
+      operationId: searchFederalPrograms
+      tags: [datasets]
+      summary: Federal grants & contributions program search
+      parameters:
+        - in: query
+          name: q
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Programs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/FederalProgramHit"
+
+  /datasets/recipients/search:
+    get:
+      operationId: searchRecipients
+      tags: [datasets]
+      summary: Cross-jurisdiction entity (recipient) search via golden records
+      parameters:
+        - in: query
+          name: q
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Recipients
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RecipientHit"
+
+  /datasets/sole-source/weak:
+    get:
+      operationId: listWeakSoleSource
+      tags: [datasets]
+      summary: Sole-source contracts with weak (short) justification text
+      responses:
+        "200":
+          description: Sole source rows
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WeakSoleSource"
+
+  /datasets/federal/program-drift:
+    get:
+      operationId: listProgramDrift
+      tags: [datasets]
+      summary: Federal programs whose stated purpose drifts across years
+      responses:
+        "200":
+          description: Drift candidates
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ProgramDrift"
+
+  /investigations:
+    get:
+      operationId: listInvestigations
+      tags: [investigations]
+      summary: List recent investigations
+      responses:
+        "200":
+          description: Investigations
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Investigation"
+    post:
+      operationId: createInvestigation
+      tags: [investigations]
+      summary: Create an investigation record (the SSE stream is at /investigate)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateInvestigationBody"
+      responses:
+        "200":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Investigation"
+
+  /investigations/{id}:
+    get:
+      operationId: getInvestigation
+      tags: [investigations]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Investigation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvestigationDetail"
+
+  /investigations/{id}/findings:
+    get:
+      operationId: listInvestigationFindings
+      tags: [investigations]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Findings
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Finding"
+
+  /kg/search:
+    get:
+      operationId: searchKnowledgeGraph
+      tags: [kg]
+      parameters:
+        - in: query
+          name: q
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Nodes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/KgNode"
+
+  /kg/investigation/{id}:
+    get:
+      operationId: getInvestigationGraph
+      tags: [kg]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Graph
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KgGraph"
+
+  /feedback:
+    post:
+      operationId: submitFeedback
+      tags: [feedback]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmitFeedbackBody"
+      responses:
+        "200":
+          description: Stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FeedbackResult"
+
+  /repo/status:
+    get:
+      operationId: getFeedbackRepoStatus
+      tags: [repo]
+      responses:
+        "200":
+          description: Repo status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoStatus"
+
+  /repo/init:
+    post:
+      operationId: initFeedbackRepo
+      tags: [repo]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InitRepoBody"
+      responses:
+        "200":
+          description: Repo created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepoStatus"
+
+  /ingest/text:
+    post:
+      operationId: ingestText
+      tags: [ingest]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestTextBody"
+      responses:
+        "200":
+          description: Ingested
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestResult"
+
 components:
   schemas:
     HealthStatus:
       type: object
+      required: [status]
       properties:
         status:
           type: string
-      required:
-        - status
 
+    DatasetSummary:
+      type: object
+      required: [counts, ministries, federalDepartments]
+      properties:
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+        ministries:
+          type: integer
+        federalDepartments:
+          type: integer
+        notes:
+          type: string
+
+    Ministry:
+      type: object
+      required: [name]
+      properties:
+        shortName:
+          type: ["string", "null"]
+        name:
+          type: string
+        description:
+          type: ["string", "null"]
+        minister:
+          type: ["string", "null"]
+        deputyMinister:
+          type: ["string", "null"]
+        effectiveFrom:
+          type: ["string", "null"]
+        isActive:
+          type: ["boolean", "null"]
+
+    ProgramSummary:
+      type: object
+      required: [program, ministry, displayFiscalYear, count, totalAmount]
+      properties:
+        program:
+          type: string
+        ministry:
+          type: string
+        displayFiscalYear:
+          type: string
+        count:
+          type: integer
+        totalAmount:
+          type: string
+
+    FederalProgramHit:
+      type: object
+      required: [progName, count, totalValue]
+      properties:
+        progName:
+          type: string
+        count:
+          type: integer
+        totalValue:
+          type: ["string", "null"]
+        examplePurpose:
+          type: ["string", "null"]
+        exampleExpectedResults:
+          type: ["string", "null"]
+
+    RecipientHit:
+      type: object
+      required: [id, canonicalName, datasetSources, sourceLinkCount]
+      properties:
+        id:
+          type: integer
+        canonicalName:
+          type: string
+        entityType:
+          type: ["string", "null"]
+        bnRoot:
+          type: ["string", "null"]
+        datasetSources:
+          type: array
+          items:
+            type: string
+        sourceLinkCount:
+          type: integer
+        craProfile:
+          nullable: true
+        fedProfile:
+          nullable: true
+        abProfile:
+          nullable: true
+
+    WeakSoleSource:
+      type: object
+      required: [id, justificationChars]
+      properties:
+        id:
+          type: string
+        ministry:
+          type: ["string", "null"]
+        vendor:
+          type: ["string", "null"]
+        amount:
+          type: ["string", "null"]
+        startDate:
+          type: ["string", "null"]
+        contractServices:
+          type: ["string", "null"]
+        permittedSituations:
+          type: ["string", "null"]
+        justificationChars:
+          type: integer
+
+    ProgramDrift:
+      type: object
+      required: [progName, variants, totalValue]
+      properties:
+        progName:
+          type: string
+        variants:
+          type: integer
+        totalValue:
+          type: ["string", "null"]
+        earliestYear:
+          type: ["integer", "null"]
+        latestYear:
+          type: ["integer", "null"]
+
+    CreateInvestigationBody:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+        scope:
+          type: object
+          properties:
+            jurisdiction:
+              type: string
+              enum: [federal, alberta, both]
+            ministry:
+              type: ["string", "null"]
+            program:
+              type: ["string", "null"]
+            fiscalYear:
+              type: ["string", "null"]
+
+    Investigation:
+      type: object
+      required: [id, query, status, createdAt]
+      properties:
+        id:
+          type: string
+        query:
+          type: string
+        status:
+          type: string
+          enum: [pending, running, completed, failed]
+        createdAt:
+          type: string
+        scope:
+          nullable: true
+        summary:
+          type: ["string", "null"]
+
+    InvestigationDetail:
+      allOf:
+        - $ref: "#/components/schemas/Investigation"
+        - type: object
+          properties:
+            steps:
+              type: array
+              items:
+                $ref: "#/components/schemas/AgentStep"
+            findings:
+              type: array
+              items:
+                $ref: "#/components/schemas/Finding"
+
+    AgentStep:
+      type: object
+      required: [id, agentName, status, createdAt]
+      properties:
+        id:
+          type: string
+        agentName:
+          type: string
+        status:
+          type: string
+        startedAt:
+          type: ["string", "null"]
+        finishedAt:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+        input:
+          nullable: true
+        output:
+          nullable: true
+
+    Finding:
+      type: object
+      required: [id, title, alignmentScore, kind]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        kind:
+          type: string
+        summary:
+          type: ["string", "null"]
+        alignmentScore:
+          type: number
+        confidence:
+          type: number
+        evidence:
+          type: array
+          items:
+            $ref: "#/components/schemas/Evidence"
+        rawPayload:
+          nullable: true
+
+    Evidence:
+      type: object
+      required: [source, label]
+      properties:
+        source:
+          type: string
+        label:
+          type: string
+        snippet:
+          type: ["string", "null"]
+        url:
+          type: ["string", "null"]
+        amount:
+          type: ["string", "null"]
+        meta:
+          nullable: true
+
+    KgNode:
+      type: object
+      required: [id, label, kind]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        kind:
+          type: string
+        properties:
+          nullable: true
+
+    KgEdge:
+      type: object
+      required: [id, from, to, kind]
+      properties:
+        id:
+          type: string
+        from:
+          type: string
+        to:
+          type: string
+        kind:
+          type: string
+        validFrom:
+          type: ["string", "null"]
+        validTo:
+          type: ["string", "null"]
+        properties:
+          nullable: true
+
+    KgGraph:
+      type: object
+      required: [nodes, edges]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/KgNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/KgEdge"
+
+    SubmitFeedbackBody:
+      type: object
+      required: [investigationId, findingId, vote]
+      properties:
+        investigationId:
+          type: string
+        findingId:
+          type: string
+        vote:
+          type: string
+          enum: [up, down]
+        comment:
+          type: ["string", "null"]
+
+    FeedbackResult:
+      type: object
+      required: [id, vote]
+      properties:
+        id:
+          type: string
+        vote:
+          type: string
+        issueUrl:
+          type: ["string", "null"]
+        issueNumber:
+          type: ["integer", "null"]
+        kgUpdated:
+          type: boolean
+
+    RepoStatus:
+      type: object
+      required: [configured]
+      properties:
+        configured:
+          type: boolean
+        owner:
+          type: ["string", "null"]
+        repo:
+          type: ["string", "null"]
+        url:
+          type: ["string", "null"]
+
+    InitRepoBody:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        description:
+          type: ["string", "null"]
+        private:
+          type: boolean
+
+    IngestTextBody:
+      type: object
+      required: [title, body]
+      properties:
+        title:
+          type: string
+        body:
+          type: string
+        sourceUrl:
+          type: ["string", "null"]
+        kind:
+          type: string
+          enum: [policy, mandate, news, other]
+
+    IngestResult:
+      type: object
+      required: [id, entitiesExtracted]
+      properties:
+        id:
+          type: string
+        entitiesExtracted:
+          type: integer
+        edgesExtracted:
+          type: integer
+        kgNodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/KgNode"
