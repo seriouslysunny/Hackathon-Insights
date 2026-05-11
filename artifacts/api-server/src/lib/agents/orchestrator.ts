@@ -10,13 +10,12 @@ import {
   retrieverAgent,
   routerAgent,
   spendAnalystAgent,
+  type AgentContext,
   type SpendInsight,
 } from "./agents";
-import {
-  kgAvailable,
-  upsertEdge,
-  upsertNode,
-} from "../kg";
+import { kgAvailable, upsertEdge, upsertNode } from "../kg";
+import type { Workflow } from "../orchestrator/types";
+import type { UsageTotals } from "../llm";
 import type {
   AgentFinding,
   AgentState,
@@ -55,8 +54,10 @@ async function recordStep<T>(
   agentName: string,
   input: unknown,
   sink: StreamSink,
+  signal: AbortSignal | undefined,
   fn: () => Promise<T>,
 ): Promise<T> {
+  if (signal?.aborted) throw new Error("aborted");
   const stepId = randomUUID();
   const startedAt = new Date();
   const [row] = await db
@@ -98,27 +99,38 @@ async function recordStep<T>(
   }
 }
 
-export async function runInvestigation(args: {
+export interface RunInvestigationArgs {
   investigationId: string;
   query: string;
   scope?: AgentState["scope"];
   sink: StreamSink;
-}): Promise<{ summary: string; findings: AgentFinding[] }> {
-  const { investigationId, query, scope, sink } = args;
+  workflow: Workflow;
+  attempt: number;
+  signal?: AbortSignal;
+  onUsage?: (usage: UsageTotals) => void;
+}
 
-  await db
-    .update(investigationsTable)
-    .set({ status: "running" })
-    .where(eq(investigationsTable.id, investigationId));
+export async function runInvestigation(
+  args: RunInvestigationArgs,
+): Promise<{ summary: string; findings: AgentFinding[] }> {
+  const { investigationId, query, scope, sink, workflow, attempt, signal, onUsage } = args;
+
+  const ctx: AgentContext = {
+    workflow,
+    attempt,
+    ...(signal !== undefined ? { signal } : {}),
+    ...(onUsage !== undefined ? { onUsage } : {}),
+  };
 
   const builder = new StateGraph(StateAnno)
     .addNode("router", async (s) => {
       const plan = await recordStep(
         investigationId,
         "Router",
-        { query: s.query },
+        { query: s.query, attempt },
         sink,
-        () => routerAgent(s as unknown as AgentState),
+        signal,
+        () => routerAgent(s as unknown as AgentState, ctx),
       );
       return { plan };
     })
@@ -128,7 +140,8 @@ export async function runInvestigation(args: {
         "Retriever",
         { plan: s.plan },
         sink,
-        () => retrieverAgent(s as unknown as AgentState),
+        signal,
+        () => retrieverAgent(s as unknown as AgentState, ctx),
       );
       return { evidenceBundle };
     })
@@ -138,7 +151,8 @@ export async function runInvestigation(args: {
         "Spend Analyst",
         { plan: s.plan },
         sink,
-        () => spendAnalystAgent(s as unknown as AgentState),
+        signal,
+        () => spendAnalystAgent(s as unknown as AgentState, ctx),
       );
       return { insights };
     })
@@ -148,7 +162,8 @@ export async function runInvestigation(args: {
         "Alignment Scorer",
         { insightCount: s.insights.length },
         sink,
-        () => alignmentScorerAgent(s as unknown as AgentState, s.insights),
+        signal,
+        () => alignmentScorerAgent(s as unknown as AgentState, s.insights, ctx),
       );
       for (const f of findings) {
         await db.insert(findingsTable).values({
@@ -172,7 +187,8 @@ export async function runInvestigation(args: {
         "Report Composer",
         { findingCount: s.findings.length },
         sink,
-        () => reportComposerAgent(s as unknown as AgentState),
+        signal,
+        () => reportComposerAgent(s as unknown as AgentState, ctx),
       );
       sink({ type: "summary", summary });
       return { summary };

@@ -13,10 +13,25 @@ import {
   ListInvestigationFindingsResponse,
   ListInvestigationsResponse,
 } from "@workspace/api-zod";
-import { runInvestigation } from "../lib/agents/orchestrator";
-import type { StreamEvent, StreamSink } from "../lib/agents/types";
+import type { StreamEvent } from "../lib/agents/types";
+import { getDaemon, subscribe } from "../lib/orchestrator";
 
 const router: IRouter = Router();
+
+type WireStatus = "pending" | "running" | "completed" | "failed";
+
+/**
+ * The DB carries an additional "cancelled" status that the public API zod
+ * schemas don't know about. Map it to "failed" at the wire boundary so the
+ * generated client keeps working until the OpenAPI spec is updated.
+ */
+function mapStatus(raw: string): WireStatus {
+  if (raw === "cancelled") return "failed";
+  if (raw === "pending" || raw === "running" || raw === "completed" || raw === "failed") {
+    return raw;
+  }
+  return "failed";
+}
 
 router.get("/investigations", async (_req, res, next) => {
   try {
@@ -29,7 +44,7 @@ router.get("/investigations", async (_req, res, next) => {
       rows.map((r) => ({
         id: r.id,
         query: r.query,
-        status: r.status as "pending" | "running" | "completed" | "failed",
+        status: mapStatus(r.status),
         createdAt: r.createdAt.toISOString(),
         scope: r.scope,
         summary: r.summary,
@@ -53,10 +68,13 @@ router.post("/investigations", async (req, res, next) => {
       })
       .returning();
     if (!row) throw new Error("insert failed");
+    // Nudge the daemon so the row is picked up immediately rather than
+    // on the next scheduled tick.
+    getDaemon()?.triggerTick();
     const data = CreateInvestigationResponse.parse({
       id: row.id,
       query: row.query,
-      status: row.status,
+      status: mapStatus(row.status),
       createdAt: row.createdAt.toISOString(),
       scope: row.scope,
       summary: row.summary,
@@ -96,7 +114,7 @@ router.get("/investigations/:id", async (req, res, next) => {
     const data = GetInvestigationResponse.parse({
       id: inv.id,
       query: inv.query,
-      status: inv.status as "pending" | "running" | "completed" | "failed",
+      status: mapStatus(inv.status),
       createdAt: inv.createdAt.toISOString(),
       scope: inv.scope,
       summary: inv.summary,
@@ -157,9 +175,38 @@ router.get("/investigations/:id/findings", async (req, res, next) => {
   }
 });
 
+router.post("/investigations/:id/cancel", async (req, res, next) => {
+  try {
+    const id = req.params["id"];
+    if (!id) {
+      res.status(400).json({ error: "id required" });
+      return;
+    }
+    const rows = await db
+      .select()
+      .from(investigationsTable)
+      .where(eq(investigationsTable.id, id));
+    const inv = rows[0];
+    if (!inv) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    await db
+      .update(investigationsTable)
+      .set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(investigationsTable.id, id));
+    // Best-effort: ask the daemon to abort an in-flight worker.
+    const daemon = getDaemon();
+    const aborted = daemon ? daemon.requestCancel(id) : false;
+    res.json({ id, cancelled: true, abortedInFlight: aborted });
+  } catch (err) {
+    next(err);
+  }
+});
+
 /**
- * SSE: stream the agent run for an existing investigation. The investigation
- * row must already exist (call POST /investigations first).
+ * SSE: subscribe to the daemon's event stream for this investigation. The
+ * daemon is the sole driver of execution; this route only observes.
  */
 router.get("/investigate", async (req, res) => {
   const id = String(req.query["id"] ?? "");
@@ -182,32 +229,50 @@ router.get("/investigate", async (req, res) => {
   res.setHeader("Connection", "keep-alive");
   (res as unknown as { flushHeaders?: () => void }).flushHeaders?.();
 
-  const send: StreamSink = (e: StreamEvent) => {
+  const write = (e: StreamEvent) => {
     res.write(`data: ${JSON.stringify(e)}\n\n`);
   };
+
+  // If the investigation already reached a terminal state, send a final
+  // summary event and close — no need to keep the connection open.
+  if (
+    inv.status === "completed" ||
+    inv.status === "failed" ||
+    inv.status === "cancelled"
+  ) {
+    write({
+      type: "log",
+      message: `investigation already ${inv.status}`,
+    });
+    if (inv.summary) write({ type: "summary", summary: inv.summary });
+    write({ type: "done", investigationId: id });
+    res.end();
+    return;
+  }
 
   const heartbeat = setInterval(() => {
     res.write(`: ping\n\n`);
   }, 15_000);
 
-  try {
-    await runInvestigation({
-      investigationId: id,
-      query: inv.query,
-      scope: inv.scope as never,
-      sink: send,
-    });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    send({ type: "agent_error", agent: "orchestrator", error: message, stepId: "" });
-    await db
-      .update(investigationsTable)
-      .set({ status: "failed", summary: message, finishedAt: new Date() })
-      .where(eq(investigationsTable.id, id));
-  } finally {
+  // Nudge the daemon so a freshly-created investigation picks up quickly.
+  getDaemon()?.triggerTick();
+
+  let unsubscribe: (() => void) | null = null;
+  const cleanup = () => {
     clearInterval(heartbeat);
-    res.end();
-  }
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = null;
+    }
+  };
+  unsubscribe = subscribe(id, (e) => {
+    write(e);
+    if (e.type === "done") {
+      cleanup();
+      res.end();
+    }
+  });
+  req.on("close", cleanup);
 });
 
 export default router;

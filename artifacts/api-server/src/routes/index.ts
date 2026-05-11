@@ -6,6 +6,7 @@ import feedbackRouter from "./feedback";
 import repoRouter from "./repo";
 import kgRouter from "./kg";
 import ingestRouter from "./ingest";
+import orchestratorRouter from "./orchestrator";
 
 const router: IRouter = Router();
 
@@ -16,5 +17,6 @@ router.use(feedbackRouter);
 router.use(repoRouter);
 router.use(kgRouter);
 router.use(ingestRouter);
+router.use(orchestratorRouter);
 
 export default router;

@@ -18,12 +18,25 @@ export const gemini = new GoogleGenAI({
 export const PRO_MODEL = "gemini-2.5-pro";
 export const FAST_MODEL = "gemini-2.5-flash";
 
-export async function complete(opts: {
+export interface UsageTotals {
+  input: number;
+  output: number;
+  total: number;
+}
+
+export interface CompleteOpts {
   system?: string;
   user: string;
   json?: boolean;
   model?: string;
-}): Promise<string> {
+  signal?: AbortSignal;
+  onUsage?: (usage: UsageTotals) => void;
+}
+
+export async function complete(opts: CompleteOpts): Promise<string> {
+  if (opts.signal?.aborted) {
+    throw new Error("aborted");
+  }
   const contents = [{ role: "user", parts: [{ text: opts.user }] }];
   const config: Record<string, unknown> = { maxOutputTokens: 8192 };
   if (opts.system) config["systemInstruction"] = opts.system;
@@ -33,14 +46,16 @@ export async function complete(opts: {
     contents,
     config,
   });
+  if (opts.onUsage) {
+    const usage = extractUsage(res);
+    if (usage) opts.onUsage(usage);
+  }
   return res.text ?? "";
 }
 
-export async function completeJson<T>(opts: {
-  system?: string;
-  user: string;
-  model?: string;
-}): Promise<T> {
+export async function completeJson<T>(
+  opts: Omit<CompleteOpts, "json">,
+): Promise<T> {
   const text = await complete({ ...opts, json: true });
   try {
     return JSON.parse(text) as T;
@@ -48,6 +63,27 @@ export async function completeJson<T>(opts: {
     logger.error({ err, text: text.slice(0, 400) }, "Gemini JSON parse failed");
     throw new Error("LLM returned non-JSON output");
   }
+}
+
+function extractUsage(res: unknown): UsageTotals | null {
+  if (!res || typeof res !== "object") return null;
+  const meta = (res as { usageMetadata?: unknown }).usageMetadata;
+  if (!meta || typeof meta !== "object") return null;
+  const m = meta as Record<string, unknown>;
+  const input = pickNumber(m["promptTokenCount"]);
+  const output = pickNumber(m["candidatesTokenCount"]);
+  const total = pickNumber(m["totalTokenCount"]);
+  if (input === null && output === null && total === null) return null;
+  const inN = input ?? 0;
+  const outN = output ?? 0;
+  return {
+    input: inN,
+    output: outN,
+    total: total ?? inN + outN,
+  };
+}
+function pickNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 /**

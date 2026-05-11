@@ -73,6 +73,26 @@ export type StreamEvent =
   | { type: "finding"; finding: AgentFinding }
   | { type: "summary"; summary: string }
   | { type: "done"; investigationId: string }
-  | { type: "log"; message: string };
+  | { type: "log"; message: string }
+  | {
+      type: "usage";
+      input: number;
+      output: number;
+      total: number;
+      agent?: string;
+    }
+  | {
+      type: "lifecycle";
+      phase:
+        | "dispatched"
+        | "running"
+        | "retry_scheduled"
+        | "cancelled"
+        | "stalled"
+        | "failed";
+      attempt: number;
+      message?: string;
+      retryInMs?: number;
+    };
 
 export type StreamSink = (e: StreamEvent) => void;

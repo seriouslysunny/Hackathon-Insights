@@ -5,7 +5,9 @@ import {
   ministries as ministriesQ,
   recipients as recipientsQ,
 } from "@workspace/hackathon-db";
-import { completeJson, FAST_MODEL, PRO_MODEL } from "../llm";
+import { completeJson, type UsageTotals } from "../llm";
+import { render } from "../orchestrator/template";
+import type { Workflow } from "../orchestrator/types";
 import type {
   AgentFinding,
   AgentState,
@@ -13,41 +15,60 @@ import type {
   ResearchPlan,
 } from "./types";
 
+export interface AgentContext {
+  workflow: Workflow;
+  attempt: number;
+  signal?: AbortSignal;
+  onUsage?: (usage: UsageTotals) => void;
+}
+
+function requirePrompt(workflow: Workflow, name: string) {
+  const p = workflow.prompts[name];
+  if (!p || (!p.system && !p.user)) {
+    throw new Error(`workflow prompt "${name}" missing in WORKFLOW.md`);
+  }
+  return p;
+}
+
+function abortIf(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error("aborted");
+}
+
 /* ---------- Router ---------- */
-export async function routerAgent(state: AgentState): Promise<ResearchPlan> {
+export async function routerAgent(
+  state: AgentState,
+  ctx: AgentContext,
+): Promise<ResearchPlan> {
+  abortIf(ctx.signal);
   const ministries = await ministriesQ.listAuthoritative();
   const ministryList = ministries.map((m) => m.name).join(", ");
-  const plan = await completeJson<ResearchPlan>({
-    model: FAST_MODEL,
-    system: `You are a routing planner for a Canadian government policy
-misalignment investigator. Given a user's query, decide which investigation lane
-to pursue and produce 3-6 short search terms suitable for full-text search over
-Alberta + federal grants. Output strict JSON.
-
-Lanes:
-- ministry_focus: a specific Alberta ministry's spending vs mandate
-- recipient_focus: a specific recipient organisation
-- cross_jurisdiction: same recipient funded by both fed + AB
-- sole_source: weak-justification non-competitive procurement
-- broad: open-ended
-
-Ministries available: ${ministryList}
-
-Return JSON with shape:
-{ "intent": <lane>, "searchTerms": string[], "ministry": string|null,
-  "program": string|null, "recipientName": string|null,
-  "fiscalYear": string|null, "rationale": string }`,
-    user: `Query: "${state.query}"\nUser scope hint: ${JSON.stringify(state.scope ?? {})}`,
+  const prompt = requirePrompt(ctx.workflow, "router");
+  const vars = {
+    issue: {
+      query: state.query,
+      scope: JSON.stringify(state.scope ?? {}),
+      attempt: ctx.attempt,
+    },
+    ministry_list: ministryList,
+  };
+  return completeJson<ResearchPlan>({
+    model: ctx.workflow.config.models.router,
+    system: render(prompt.system, vars),
+    user: render(prompt.user, vars),
+    signal: ctx.signal,
+    onUsage: ctx.onUsage,
   });
-  return plan;
 }
 
 /* ---------- Retriever ---------- */
 export async function retrieverAgent(
   state: AgentState,
+  ctx: AgentContext,
 ): Promise<AgentState["evidenceBundle"]> {
+  abortIf(ctx.signal);
   const plan = state.plan;
   if (!plan) throw new Error("retrieverAgent: missing plan");
+  const r = ctx.workflow.config.retrieval;
 
   const bundle: AgentState["evidenceBundle"] = {
     federalPrograms: [],
@@ -59,11 +80,12 @@ export async function retrieverAgent(
   };
 
   if (plan.ministry) {
+    abortIf(ctx.signal);
     const min = await ministriesQ.getByName(plan.ministry);
     if (min) {
       const fs = await ministriesQ.fiscalSummary(min.name).catch(() => []);
       const programs = await ministriesQ
-        .topPrograms(min.name, plan.fiscalYear ?? undefined, 15)
+        .topPrograms(min.name, plan.fiscalYear ?? undefined, r.ministryProgramLimit)
         .catch(() => []);
       bundle.ministry = {
         name: min.name,
@@ -88,8 +110,11 @@ export async function retrieverAgent(
     }
   }
 
-  for (const term of plan.searchTerms.slice(0, 3)) {
-    const fp = await federalQ.searchPrograms(term, 6).catch(() => []);
+  for (const term of plan.searchTerms.slice(0, r.searchTermLimit)) {
+    abortIf(ctx.signal);
+    const fp = await federalQ
+      .searchPrograms(term, r.federalProgramLimit)
+      .catch(() => []);
     bundle.federalPrograms.push(...fp);
     fp.slice(0, 3).forEach((p) =>
       bundle.raw.push({
@@ -102,22 +127,27 @@ export async function retrieverAgent(
   }
 
   if (plan.recipientName || plan.intent === "cross_jurisdiction") {
+    abortIf(ctx.signal);
     const recips = await recipientsQ
-      .search(plan.recipientName ?? plan.searchTerms[0] ?? "", 8)
+      .search(plan.recipientName ?? plan.searchTerms[0] ?? "", r.recipientLimit)
       .catch(() => []);
     bundle.recipients.push(...recips);
-    recips.slice(0, 4).forEach((r) =>
+    recips.slice(0, 4).forEach((rec) =>
       bundle.raw.push({
         source: "general.entity_golden_records",
-        label: `Recipient: ${r.canonical_name}`,
-        snippet: `Sources: ${r.dataset_sources.join(", ")}`,
+        label: `Recipient: ${rec.canonical_name}`,
+        snippet: `Sources: ${rec.dataset_sources.join(", ")}`,
       }),
     );
   }
 
   if (plan.intent === "cross_jurisdiction" || plan.intent === "broad") {
+    abortIf(ctx.signal);
     const xj = await alignmentQ
-      .crossJurisdictionRecipients(plan.searchTerms[0] ?? "", 10)
+      .crossJurisdictionRecipients(
+        plan.searchTerms[0] ?? "",
+        r.crossJurisdictionLimit,
+      )
       .catch(() => []);
     bundle.crossJurisdiction.push(...xj);
     xj.slice(0, 4).forEach((c) =>
@@ -130,7 +160,10 @@ export async function retrieverAgent(
   }
 
   if (plan.intent === "sole_source" || plan.intent === "broad") {
-    const ws = await alignmentQ.weakSoleSourceJustifications(8).catch(() => []);
+    abortIf(ctx.signal);
+    const ws = await alignmentQ
+      .weakSoleSourceJustifications(r.soleSourceLimit)
+      .catch(() => []);
     bundle.weakSoleSource.push(...ws);
     ws.slice(0, 4).forEach((s) =>
       bundle.raw.push({
@@ -143,7 +176,10 @@ export async function retrieverAgent(
   }
 
   if (plan.intent === "broad" || plan.intent === "ministry_focus") {
-    const drift = await alignmentQ.federalProgramDrift(8).catch(() => []);
+    abortIf(ctx.signal);
+    const drift = await alignmentQ
+      .federalProgramDrift(r.programDriftLimit)
+      .catch(() => []);
     bundle.programDrift.push(...drift);
   }
 
@@ -159,16 +195,27 @@ export interface SpendInsight {
 
 export async function spendAnalystAgent(
   state: AgentState,
+  ctx: AgentContext,
 ): Promise<SpendInsight[]> {
+  abortIf(ctx.signal);
+  const prompt = requirePrompt(ctx.workflow, "spend");
+  const vars = {
+    issue: {
+      query: state.query,
+      scope: JSON.stringify(state.scope ?? {}),
+      attempt: ctx.attempt,
+    },
+    plan: JSON.stringify(state.plan),
+    evidence: JSON.stringify(
+      truncate(state.evidenceBundle, ctx.workflow.config.retrieval.evidenceTruncateChars),
+    ),
+  };
   const out = await completeJson<{ insights: SpendInsight[] }>({
-    model: FAST_MODEL,
-    system: `You are a fiscal analyst. Given evidence about Canadian / Albertan
-government spending, produce 2-4 concrete numerical observations (largest
-recipients, year-over-year changes, sole-source proportion, dual-funding
-overlaps). Output JSON: { "insights": SpendInsight[] }`,
-    user: `Query: ${state.query}\nPlan: ${JSON.stringify(state.plan)}\nEvidence: ${JSON.stringify(
-      truncate(state.evidenceBundle, 25_000),
-    )}`,
+    model: ctx.workflow.config.models.spend,
+    system: render(prompt.system, vars),
+    user: render(prompt.user, vars),
+    signal: ctx.signal,
+    onUsage: ctx.onUsage,
   });
   return out.insights ?? [];
 }
@@ -188,28 +235,31 @@ export interface AlignmentRaw {
 export async function alignmentScorerAgent(
   state: AgentState,
   insights: SpendInsight[],
+  ctx: AgentContext,
 ): Promise<AgentFinding[]> {
+  abortIf(ctx.signal);
+  const prompt = requirePrompt(ctx.workflow, "scorer");
+  const vars = {
+    issue: {
+      query: state.query,
+      scope: JSON.stringify(state.scope ?? {}),
+      attempt: ctx.attempt,
+    },
+    plan: JSON.stringify(state.plan),
+    insights: JSON.stringify(insights),
+    evidence: JSON.stringify(
+      truncate(
+        state.evidenceBundle,
+        ctx.workflow.config.retrieval.scorerEvidenceTruncateChars,
+      ),
+    ),
+  };
   const raw = await completeJson<AlignmentRaw>({
-    model: PRO_MODEL,
-    system: `You are an investigative policy analyst comparing STATED policy
-outcomes (mandates, program purposes, expected results) against ACTUAL spending
-behaviour. Produce 2-5 findings.
-
-For each finding, choose kind from:
-- cross_jurisdiction_duplication
-- ministry_mandate_mismatch
-- weak_sole_source_justification
-- federal_program_drift
-- recipient_mission_mismatch
-- general
-
-alignmentScore is from -1 (severe misalignment) to +1 (strong alignment).
-confidence is 0..1. Evidence labels MUST come from the evidence bundle's "raw"
-items (use their "label" field). Output strict JSON.`,
-    user: `Query: ${state.query}
-Plan: ${JSON.stringify(state.plan)}
-Spend insights: ${JSON.stringify(insights)}
-Evidence: ${JSON.stringify(truncate(state.evidenceBundle, 30_000))}`,
+    model: ctx.workflow.config.models.scorer,
+    system: render(prompt.system, vars),
+    user: render(prompt.user, vars),
+    signal: ctx.signal,
+    onUsage: ctx.onUsage,
   });
 
   const labelToEvidence = new Map<string, EvidenceItem>();
@@ -229,27 +279,39 @@ Evidence: ${JSON.stringify(truncate(state.evidenceBundle, 30_000))}`,
       .filter((e): e is EvidenceItem => Boolean(e)),
     rawPayload: {
       generatedBy: "alignmentScorerAgent",
-      model: PRO_MODEL,
+      model: ctx.workflow.config.models.scorer,
       raw: f,
     },
   }));
 }
 
 /* ---------- Report Composer ---------- */
-export async function reportComposerAgent(state: AgentState): Promise<string> {
+export async function reportComposerAgent(
+  state: AgentState,
+  ctx: AgentContext,
+): Promise<string> {
+  abortIf(ctx.signal);
+  const prompt = requirePrompt(ctx.workflow, "composer");
+  const findingsMeta = state.findings.map((f) => ({
+    kind: f.kind,
+    title: f.title,
+    summary: f.summary,
+    alignmentScore: f.alignmentScore,
+  }));
+  const vars = {
+    issue: {
+      query: state.query,
+      scope: JSON.stringify(state.scope ?? {}),
+      attempt: ctx.attempt,
+    },
+    findings_meta: JSON.stringify(findingsMeta),
+  };
   const out = await completeJson<{ summary: string }>({
-    model: FAST_MODEL,
-    system: `You are an editor. Write a 4-6 sentence executive summary of the
-investigation: what we asked, what we looked at, what we found, and what to do
-next. Plain text only inside the JSON string. Output: { "summary": string }`,
-    user: `Query: ${state.query}\nFindings: ${JSON.stringify(
-      state.findings.map((f) => ({
-        kind: f.kind,
-        title: f.title,
-        summary: f.summary,
-        alignmentScore: f.alignmentScore,
-      })),
-    )}`,
+    model: ctx.workflow.config.models.composer,
+    system: render(prompt.system, vars),
+    user: render(prompt.user, vars),
+    signal: ctx.signal,
+    onUsage: ctx.onUsage,
   });
   return out.summary;
 }
